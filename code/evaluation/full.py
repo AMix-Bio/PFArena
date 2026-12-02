@@ -461,22 +461,33 @@ def evaluate_full_setting(
         setting=setting,
     )
     unavailable = set(_validate_predictions(truth, predictions, top_k=top_k, lenient=lenient, setting=setting))
-    if lenient == 1 and setting_requires_full_ranking(setting):
-        # Score supplied rankings, even when incomplete or containing invalid entries.
-        # Replace the whole ranking only when no prediction rows were supplied.
-        unavailable = {assay for assay in truth if not predictions.get(assay)}
     per_assay = []
+    topped_up = []
     for assay, assay_truth in sorted(truth.items()):
         if assay in unavailable and lenient == 2:
             continue
+        prediction_status = "provided"
         if assay in unavailable:
-            pred_rows = missing_query_random_predictions(assay_truth, enabled=True)
-            if not setting_requires_full_ranking(setting):
-                pred_rows = pred_rows[:top_k]
+            random_rows = missing_query_random_predictions(assay_truth, enabled=True)
+            provided = predictions.get(assay, [])
+            if setting == TASK_NAMES["1"] and provided:
+                # Keep submitted slots (including invalid/duplicate entries) and
+                # fill only the shortfall with previously unsubmitted mutants.
+                submitted = {row.mutant for row in provided}
+                remaining = required_prediction_count(assay_truth, top_k) - len(provided)
+                additions = [row for row in random_rows if row.mutant not in submitted]
+                pred_rows = provided + additions[:remaining]
+                prediction_status = "random_top_up"
+                topped_up.append(assay)
+            else:
+                pred_rows = random_rows
+                if not setting_requires_full_ranking(setting):
+                    pred_rows = pred_rows[:top_k]
+                prediction_status = "random_replacement"
         else:
             pred_rows = predictions[assay]
         row = evaluate_one_assay(truth=assay_truth, pred_rows=pred_rows, top_k=top_k, setting=setting)
-        row["prediction_status"] = "random_replacement" if assay in unavailable else "provided"
+        row["prediction_status"] = prediction_status
         row["num_provided_predictions"] = len(predictions.get(assay, []))
         per_assay.append(row)
     summary = summarize_full_results(
@@ -489,10 +500,14 @@ def evaluate_full_setting(
         top_k=top_k,
         lenient=lenient,
     )
-    replaced = sorted(unavailable) if lenient == 1 else []
+    replaced = sorted(unavailable - set(topped_up)) if lenient == 1 else []
     skipped = sorted(unavailable) if lenient == 2 else []
-    summary["quality"].update(random_replacement_cases=len(replaced), skipped_cases=len(skipped))
-    summary["problem_assays"].update(random_replacement_cases=replaced, skipped_cases=skipped)
+    summary["quality"].update(
+        random_replacement_cases=len(replaced), random_top_up_cases=len(topped_up), skipped_cases=len(skipped)
+    )
+    summary["problem_assays"].update(
+        random_replacement_cases=replaced, random_top_up_cases=topped_up, skipped_cases=skipped
+    )
     return FullEvaluationResult(per_assay=per_assay, summary=summary)
 
 
@@ -886,6 +901,7 @@ def write_summary_csv(path: Path, summary: dict[str, Any]) -> None:
         "num_target_cases": summary["num_target_cases"],
         "lenient": summary["lenient"],
         "random_replacement_cases": quality["random_replacement_cases"],
+        "random_top_up_cases": quality["random_top_up_cases"],
         "skipped_cases": quality["skipped_cases"],
         **metrics,
         "missing_assays": quality["missing_assays"],
