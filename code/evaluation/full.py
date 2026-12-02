@@ -463,26 +463,46 @@ def evaluate_full_setting(
     unavailable = set(_validate_predictions(truth, predictions, top_k=top_k, lenient=lenient, setting=setting))
     per_assay = []
     topped_up = []
+    truncated = []
     for assay, assay_truth in sorted(truth.items()):
         if assay in unavailable and lenient == 2:
             continue
         prediction_status = "provided"
         if assay in unavailable:
-            random_rows = missing_query_random_predictions(assay_truth, enabled=True)
             provided = predictions.get(assay, [])
-            if setting == TASK_NAMES["1"] and provided:
+            target_count = (
+                len(assay_truth.rows)
+                if setting_requires_full_ranking(setting)
+                else required_prediction_count(assay_truth, top_k)
+            )
+            if len(provided) > target_count:
+                pred_rows = provided[:target_count]
+                prediction_status = "truncated"
+                truncated.append(assay)
+            elif provided:
                 # Keep submitted slots (including invalid/duplicate entries) and
                 # fill only the shortfall with previously unsubmitted mutants.
                 submitted = {row.mutant for row in provided}
-                remaining = required_prediction_count(assay_truth, top_k) - len(provided)
+                remaining = target_count - len(provided)
+                random_rows = missing_query_random_predictions(assay_truth, enabled=True)
                 additions = [row for row in random_rows if row.mutant not in submitted]
-                pred_rows = provided + additions[:remaining]
+                # Spearman uses order_value, so appended rows must rank after
+                # every submitted row, including score-based submissions.
+                last_order = max(row.order_value for row in provided)
+                pred_rows = provided + [
+                    PredictionRow(
+                        assay=assay,
+                        mutant=addition.mutant,
+                        order_value=last_order + index,
+                        input_index=len(provided) + index - 1,
+                        source=addition.source,
+                    )
+                    for index, addition in enumerate(additions[:remaining], start=1)
+                ]
                 prediction_status = "random_top_up"
                 topped_up.append(assay)
             else:
-                pred_rows = random_rows
-                if not setting_requires_full_ranking(setting):
-                    pred_rows = pred_rows[:top_k]
+                pred_rows = missing_query_random_predictions(assay_truth, enabled=True)[:target_count]
                 prediction_status = "random_replacement"
         else:
             pred_rows = predictions[assay]
@@ -500,13 +520,19 @@ def evaluate_full_setting(
         top_k=top_k,
         lenient=lenient,
     )
-    replaced = sorted(unavailable - set(topped_up)) if lenient == 1 else []
+    replaced = sorted(unavailable - set(topped_up) - set(truncated)) if lenient == 1 else []
     skipped = sorted(unavailable) if lenient == 2 else []
     summary["quality"].update(
-        random_replacement_cases=len(replaced), random_top_up_cases=len(topped_up), skipped_cases=len(skipped)
+        random_replacement_cases=len(replaced),
+        random_top_up_cases=len(topped_up),
+        truncated_cases=len(truncated),
+        skipped_cases=len(skipped),
     )
     summary["problem_assays"].update(
-        random_replacement_cases=replaced, random_top_up_cases=topped_up, skipped_cases=skipped
+        random_replacement_cases=replaced,
+        random_top_up_cases=topped_up,
+        truncated_cases=truncated,
+        skipped_cases=skipped,
     )
     return FullEvaluationResult(per_assay=per_assay, summary=summary)
 
@@ -902,6 +928,7 @@ def write_summary_csv(path: Path, summary: dict[str, Any]) -> None:
         "lenient": summary["lenient"],
         "random_replacement_cases": quality["random_replacement_cases"],
         "random_top_up_cases": quality["random_top_up_cases"],
+        "truncated_cases": quality["truncated_cases"],
         "skipped_cases": quality["skipped_cases"],
         **metrics,
         "missing_assays": quality["missing_assays"],
